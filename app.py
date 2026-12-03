@@ -47,6 +47,83 @@ def send_hl7_message(message: str, host: str, port: int, timeout=10,
     except Exception as e:
         return f"Error: {e}"
 
+class MLLPClient:
+    """MLLP client that keeps one connection open across sends.
+
+    Reconnects and retries (exponential backoff) when the connection has been
+    dropped, e.g. by a firewall idle timeout, or the peer closes before ACKing.
+    A retried message is resent unchanged, so it keeps the same MSH-10.
+    """
+
+    def __init__(self, host, port, timeout=10, use_ssl=False, ignore_cert=False,
+                 max_retries=3, backoff=0.5, max_backoff=5.0, sleep=time.sleep):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.use_ssl, self.ignore_cert = use_ssl, ignore_cert
+        self.max_retries, self.backoff, self.max_backoff = max_retries, backoff, max_backoff
+        self._sleep = sleep
+        self.sock = None
+        self._buf = b''
+        self.connects = 0
+        self.retries = 0
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if self.use_ssl:
+                sock = build_ssl_context(self.ignore_cert).wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
+        self._buf = b''
+        self.connects += 1
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self._buf = b''
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _recv_ack(self):
+        while MLLP_END_BLOCK not in self._buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("connection closed before ACK was received")
+            self._buf += chunk
+        data, _, self._buf = self._buf.partition(MLLP_END_BLOCK)
+        return data.lstrip(MLLP_START_BLOCK).decode(errors="replace")
+
+    def send(self, message: str):
+        """Send one message and return the ACK, or a string starting with 'Error:'."""
+        payload = MLLP_START_BLOCK + message.encode() + MLLP_END_BLOCK
+        last_error = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                if self.sock is None:
+                    self.connect()
+                self.sock.sendall(payload)
+                return self._recv_ack()
+            except Exception as e:
+                last_error = e
+                self.close()
+                # Retrying can't fix an untrusted certificate.
+                if isinstance(e, ssl.SSLCertVerificationError) or attempt >= self.max_retries:
+                    break
+                self.retries += 1
+                self._sleep(min(self.backoff * (2 ** attempt), self.max_backoff))
+        return f"Error: {last_error} (after {attempt + 1} attempt(s))"
+
 def _exchange(sock, mllp_message: bytes):
     sock.sendall(mllp_message)
     ack_data = b''
@@ -205,6 +282,15 @@ ignore_cert = ssl_col2.checkbox(
     disabled=not use_ssl,
     help="Skip certificate and hostname verification (e.g. self-signed certs). Only applies when SSL is enabled."
 )
+reuse_connection = st.checkbox(
+    "Keep connection open between messages",
+    value=True,
+    help="Reuse one connection for the whole batch (faster, especially with SSL). "
+         "If it is dropped, it reconnects and retries automatically."
+)
+max_retries = st.number_input("Max retries per message", min_value=0, value=3, step=1,
+                              disabled=not reuse_connection,
+                              help="Reconnect-and-resend attempts after a failed send, with exponential backoff.")
 simulate_ack = st.checkbox(
     "Simulate ACK (no network send)",
     value=False,
@@ -244,6 +330,8 @@ if st.button("Send HL7 Message"):
 
         status_placeholder = st.empty()
         stop_placeholder = st.empty()
+        client = MLLPClient(host, int(port), use_ssl=use_ssl, ignore_cert=ignore_cert,
+                            max_retries=int(max_retries) if reuse_connection else 0)
         live_table_placeholder = st.empty() if scheduled_mode else None
 
         if scheduled_mode:
@@ -269,8 +357,9 @@ if st.button("Send HL7 Message"):
                     if simulate_ack:
                         ack = build_fake_ack(message_to_send, message_id)
                     else:
-                        ack = send_hl7_message(message_to_send, host, int(port),
-                                         use_ssl=use_ssl, ignore_cert=ignore_cert)
+                        ack = client.send(message_to_send)
+                        if not reuse_connection:
+                            client.close()
                     attempt_duration = time.perf_counter() - attempt_start
                     if ack.startswith("Error:"):
                         results["error_message"] = f"Cycle {cycle}, Message {msg_idx}, Attempt {attempt}: {ack}"
@@ -308,6 +397,9 @@ if st.button("Send HL7 Message"):
                     )
                     time.sleep(min(1.0, remaining))
 
+        client.close()
+        results["connects"] = client.connects
+        results["retries"] = client.retries
         status_placeholder.empty()
         stop_placeholder.empty()
         if live_table_placeholder:
@@ -343,6 +435,9 @@ if results and results["ack_records"]:
         st.error("\u274c ACK Status: AR (Application Reject)")
     else:
         st.warning(f"\u26a0\ufe0f Unknown ACK status: {status}")
+    if results.get("retries"):
+        st.warning(f"Connection was re-established {results['retries']} time(s) during this run "
+                   f"({results['connects']} connection(s) total).")
     if last_message_id:
         st.info(f"Last sent Message Control ID (MSH-10): {last_message_id}")
 

@@ -12,6 +12,7 @@ from app import (
     load_config,
     save_config,
     send_hl7_message,
+    MLLPClient,
     parse_ack_status,
     split_hl7_messages,
     with_message_control_id,
@@ -310,3 +311,101 @@ class TestSsl:
         bad = send_hl7_message("MSH|x", "127.0.0.1", port, timeout=5, use_ssl=True)
         srv.close()
         assert bad.startswith("Error:")
+
+
+# ============================================================
+# MLLPClient (persistent connection + retries)
+# ============================================================
+
+def _ack_server(drop_after=None):
+    """Plain MLLP server. Replies AA to each message. If drop_after is set, closes
+    each connection after that many messages (simulating a firewall idle drop)
+    WITHOUT acking the next one. Returns (port, stats, stop)."""
+    import threading
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0)); srv.listen(5)
+    stats = {"accepts": 0, "messages": 0}
+
+    def handle(conn):
+        served = 0
+        buf = b''
+        with conn:
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf += chunk
+                while MLLP_END_BLOCK in buf:
+                    _, _, buf = buf.partition(MLLP_END_BLOCK)
+                    if drop_after is not None and served >= drop_after:
+                        return  # close without ACK
+                    served += 1
+                    stats["messages"] += 1
+                    conn.sendall(MLLP_START_BLOCK + b"MSH|x\rMSA|AA|1\r" + MLLP_END_BLOCK)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            stats["accepts"] += 1
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1], stats, srv.close
+
+
+class TestMLLPClient:
+    def test_reuses_one_connection(self):
+        port, stats, stop = _ack_server()
+        with MLLPClient("127.0.0.1", port, timeout=3) as c:
+            acks = [c.send(f"MSH|{i}") for i in range(5)]
+        stop()
+        assert all("MSA|AA" in a for a in acks)
+        assert stats["accepts"] == 1 and c.connects == 1 and c.retries == 0
+
+    def test_reconnects_after_server_drops_connection(self):
+        port, stats, stop = _ack_server(drop_after=1)
+        with MLLPClient("127.0.0.1", port, timeout=3, backoff=0, sleep=lambda s: None) as c:
+            acks = [c.send(f"MSH|{i}") for i in range(4)]
+        stop()
+        assert all("MSA|AA" in a for a in acks)
+        assert c.retries >= 1 and stats["accepts"] > 1
+
+    def test_gives_up_after_max_retries(self):
+        sleeps = []
+        c = MLLPClient("127.0.0.1", 1, timeout=1, max_retries=2, backoff=0.5, sleep=sleeps.append)
+        result = c.send("MSH|x")
+        assert result.startswith("Error:") and "3 attempt(s)" in result
+        assert sleeps == [0.5, 1.0]
+
+    def test_no_retries_when_zero(self):
+        sleeps = []
+        c = MLLPClient("127.0.0.1", 1, timeout=1, max_retries=0, sleep=sleeps.append)
+        assert c.send("MSH|x").startswith("Error:") and sleeps == []
+
+    def test_backoff_is_capped(self):
+        sleeps = []
+        c = MLLPClient("127.0.0.1", 1, timeout=1, max_retries=5, backoff=1, max_backoff=3, sleep=sleeps.append)
+        c.send("MSH|x")
+        assert sleeps == [1, 2, 3, 3, 3]
+
+    def test_cert_failure_not_retried(self):
+        import ssl as _ssl
+        sleeps = []
+        c = MLLPClient("127.0.0.1", 1, max_retries=3, sleep=sleeps.append)
+        with patch.object(c, "connect", side_effect=_ssl.SSLCertVerificationError("bad cert")):
+            result = c.send("MSH|x")
+        assert result.startswith("Error:") and sleeps == [] and "1 attempt(s)" in result
+
+    def test_closed_before_ack_is_error(self):
+        port, stats, stop = _ack_server(drop_after=0)
+        c = MLLPClient("127.0.0.1", port, timeout=3, max_retries=1, backoff=0, sleep=lambda s: None)
+        result = c.send("MSH|x")
+        stop()
+        assert result.startswith("Error:") and "closed before ACK" in result
